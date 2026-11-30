@@ -647,4 +647,41 @@ def test_create_chat_message_content_getattr_guard_on_missing_attribute(google_a
     assert "thought_signature" not in fc_items[0].metadata
 
 
+async def test_google_ai_streaming_multiple_calls_same_function_separate_chunks(
+    google_ai_unit_test_env,
+    chat_history: ChatHistory,
+) -> None:
+    """Test streaming calls to the same function in separate chunks keep distinct IDs."""
+    from google.genai.types import Candidate, Content, GenerateContentResponse, Part
+
+    from semantic_kernel.contents.function_call_content import FunctionCallContent
+
+    def make_chunk(city: str) -> GenerateContentResponse:
+        part = Part.from_function_call(name="weather-get_forecast", args={"city": city})
+        return GenerateContentResponse(candidates=[Candidate(index=0, content=Content(role="model", parts=[part]))])
+
+    async def fake_stream():
+        yield make_chunk("Paris")
+        yield make_chunk("London")
+
+    custom_client = Client(api_key="fake-api-key-for-testing")
+    custom_client.aio.models.generate_content_stream = AsyncMock(return_value=fake_stream())
+    service = GoogleAIChatCompletion(client=custom_client)
+
+    chunks = []
+    async for messages in service.get_streaming_chat_message_contents(
+        chat_history, GoogleAIChatPromptExecutionSettings()
+    ):
+        chunks.extend(messages)
+
+    assert len(chunks) == 2
+    combined = chunks[0] + chunks[1]
+    fc_items = [item for item in combined.items if isinstance(item, FunctionCallContent)]
+    assert len(fc_items) == 2
+    assert fc_items[0].id == "weather-get_forecast_0"
+    assert fc_items[0].arguments == {"city": "Paris"}
+    assert fc_items[1].id == "weather-get_forecast_1"
+    assert fc_items[1].arguments == {"city": "London"}
+
+
 # endregion deserialization
