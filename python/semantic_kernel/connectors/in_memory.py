@@ -746,16 +746,14 @@ class InMemoryCollection(
 
     async def _generate_return_list(
         self, return_records: dict[TKey, float], options: VectorSearchOptions | None
-    ) -> AsyncIterable[dict]:
+    ) -> AsyncIterable[tuple[dict, float]]:
         top = 3 if not options else options.top
         skip = 0 if not options else options.skip
         returned = 0
         for idx, key in enumerate(return_records.keys()):
             if idx >= skip:
                 returned += 1
-                rec = self.inner_storage[key]
-                rec[IN_MEMORY_SCORE_KEY] = return_records[key]
-                yield rec
+                yield self.inner_storage[key], return_records[key]
                 if returned >= top:
                     break
 
@@ -913,9 +911,15 @@ class InMemoryCollection(
         return float(calc)
 
     def _get_record_from_result(self, result: Any) -> Any:
+        if isinstance(result, tuple):
+            return result[0]
+        if isinstance(result, dict) and IN_MEMORY_SCORE_KEY in result:
+            return {k: v for k, v in result.items() if k != IN_MEMORY_SCORE_KEY}
         return result
 
     def _get_score_from_result(self, result: Any) -> float | None:
+        if isinstance(result, tuple):
+            return result[1]
         return result.get(IN_MEMORY_SCORE_KEY)
 
 

@@ -1,13 +1,14 @@
 # Copyright (c) Microsoft. All rights reserved.
 
 import ast
+from typing import Annotated
 
-from pydantic import ConfigDict, Field, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, model_serializer
 from pytest import fixture, mark, raises
 
 from semantic_kernel.connectors.in_memory import InMemoryCollection, InMemoryStore
 from semantic_kernel.data._shared import default_dynamic_filter_function
-from semantic_kernel.data.vector import DistanceFunction
+from semantic_kernel.data.vector import DistanceFunction, VectorStoreField, vectorstoremodel
 from semantic_kernel.exceptions.vector_store_exceptions import VectorStoreOperationException
 
 
@@ -518,3 +519,32 @@ async def test_large_sequence_repeat_filter_is_blocked(collection):
 
     with raises(VectorStoreOperationException, match="Sequence repetition in filter expressions exceeds the maximum"):
         collection._get_filtered_records(type("opt", (), {"filter": "lambda x: [0] * 2000000000"})())
+
+
+async def test_search_and_get_strict_pydantic_record():
+    @vectorstoremodel
+    class StrictRecord(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+
+        id: Annotated[str, VectorStoreField("key")]
+        content: Annotated[str, VectorStoreField("data")]
+        vector: Annotated[list[float], VectorStoreField("vector", dimensions=5)]
+
+    collection = InMemoryCollection(collection_name="strict_test", record_type=StrictRecord)
+    vector = [1.0, 0.0, 0.0, 0.0, 0.0]
+    await collection.upsert(StrictRecord(id="first", content="first content", vector=vector))
+
+    results = await collection.search(vector=vector, include_vectors=True)
+    hits = [hit async for hit in results.results]
+
+    assert len(hits) == 1
+    assert hits[0].record.id == "first"
+    assert hits[0].record.content == "first content"
+    assert hits[0].record.vector == vector
+    assert hits[0].score is not None
+
+    fetched = await collection.get("first", include_vectors=True)
+    assert fetched is not None
+    assert fetched.id == "first"
+    assert fetched.content == "first content"
+    assert fetched.vector == vector
