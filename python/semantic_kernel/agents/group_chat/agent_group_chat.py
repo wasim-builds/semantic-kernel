@@ -224,5 +224,5 @@ class AgentGroupChat(AgentChat):
         reducer = cast(ChatHistoryReducer, result)
         reduced_history = deepcopy(reducer.messages)
         await self.reset()
-        await self.add_chat_messages(reduced_history)
+        self.history.messages.extend(reduced_history)
         return True
