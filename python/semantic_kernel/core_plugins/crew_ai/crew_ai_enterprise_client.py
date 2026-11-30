@@ -31,12 +31,18 @@ class CrewAIEnterpriseClient:
         """
         self.endpoint = endpoint
         self.auth_token = auth_token
-        self.session = session if session is None else aiohttp.ClientSession()
+        self.session: aiohttp.ClientSession | None = session
         self.request_header = {
             "Authorization": f"Bearer {auth_token}",
             "Content-Type": "application/json",
             "user_agent": SEMANTIC_KERNEL_USER_AGENT,
         }
+
+    def _get_session(self) -> aiohttp.ClientSession:
+        """Return the configured HTTP session, creating a default one lazily if needed."""
+        if self.session is None:
+            self.session = aiohttp.ClientSession()
+        return self.session
 
     async def get_inputs(self) -> CrewAIRequiredInputs:
         """Get the required inputs for Crew AI.
@@ -45,7 +51,7 @@ class CrewAIEnterpriseClient:
             CrewAIRequiredInputs: The required inputs for Crew AI.
         """
         async with (
-            self.session.get(f"{self.endpoint}/inputs", headers=self.request_header) as response,  # type: ignore
+            self._get_session().get(f"{self.endpoint}/inputs", headers=self.request_header) as response,
         ):
             response.raise_for_status()
             return CrewAIRequiredInputs.model_validate_json(await response.text())
@@ -75,7 +81,7 @@ class CrewAIEnterpriseClient:
             "crewWebhookUrl": crew_webhook_url,
         }
         async with (
-            self.session.post(f"{self.endpoint}/kickoff", json=content, headers=self.request_header) as response,  # type: ignore
+            self._get_session().post(f"{self.endpoint}/kickoff", json=content, headers=self.request_header) as response,
         ):
             response.raise_for_status()
             body = await response.text()
@@ -94,7 +100,7 @@ class CrewAIEnterpriseClient:
             raise ValueError("Task ID must contain only ASCII letters, digits, underscores, or hyphens.")
 
         async with (
-            self.session.get(f"{self.endpoint}/status/{task_id}", headers=self.request_header) as response,  # type: ignore
+            self._get_session().get(f"{self.endpoint}/status/{task_id}", headers=self.request_header) as response,
         ):
             response.raise_for_status()
             body = await response.text()
@@ -102,9 +108,10 @@ class CrewAIEnterpriseClient:
 
     async def __aenter__(self):
         """Enter the session."""
-        await self.session.__aenter__()  # type: ignore
+        await self._get_session().__aenter__()
         return self
 
     async def __aexit__(self, *args, **kwargs):
         """Close the session."""
-        await self.session.close()  # type: ignore
+        if self.session is not None:
+            await self.session.close()
