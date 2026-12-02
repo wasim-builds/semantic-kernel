@@ -1,12 +1,14 @@
 # Copyright (c) Microsoft. All rights reserved.
 
+import json
 import operator
 from copy import deepcopy
 from functools import reduce
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
-from openai import AsyncStream
+from openai import AsyncOpenAI, AsyncStream
 from openai.resources.chat.completions import AsyncCompletions as AsyncChatCompletions
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.chat.chat_completion import Choice
@@ -21,10 +23,13 @@ from semantic_kernel.connectors.ai.open_ai.prompt_execution_settings.open_ai_pro
 )
 from semantic_kernel.connectors.ai.open_ai.services.open_ai_chat_completion import OpenAIChatCompletion
 from semantic_kernel.connectors.ai.prompt_execution_settings import PromptExecutionSettings
-from semantic_kernel.contents import StreamingChatMessageContent
+from semantic_kernel.contents import ChatMessageContent, StreamingChatMessageContent
 from semantic_kernel.contents.chat_history import ChatHistory
+from semantic_kernel.contents.reasoning_content import ReasoningContent
+from semantic_kernel.contents.streaming_reasoning_content import StreamingReasoningContent
 from semantic_kernel.contents.streaming_text_content import StreamingTextContent
 from semantic_kernel.contents.text_content import TextContent
+from semantic_kernel.contents.utils.author_role import AuthorRole
 from semantic_kernel.exceptions.service_exceptions import (
     ServiceInvalidExecutionSettingsError,
     ServiceInvalidResponseError,
@@ -1271,3 +1276,203 @@ async def test_scmc_every_choice_and_usage_chunk_use_settings_model_id(
 
     assert [len(batch) for batch in batches] == [2, 2]
     assert all(content.ai_model_id == "override-model" for batch in batches for content in batch)
+
+
+async def test_cmc_preserves_reasoning_content_across_auto_function_calling():
+    captured_requests: list[dict] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        captured_requests.append(body)
+        if len(captured_requests) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "c1",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": "deepseek-flash",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "reasoning_content": "R1 think",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {"name": "w-get_weather", "arguments": '{"city":"Paris"}'},
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "c2",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "deepseek-flash",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "Sunny in Paris.",
+                            "reasoning_content": "R2 think",
+                        },
+                    }
+                ],
+            },
+        )
+
+    client = AsyncOpenAI(
+        api_key="test-key",
+        base_url="https://api.deepseek.com",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    svc = OpenAIChatCompletion(ai_model_id="deepseek-flash", async_client=client)
+    kernel = Kernel()
+    kernel.add_function("w", kernel_function(lambda city: "sunny", name="get_weather"))
+    history = ChatHistory()
+    history.add_user_message("weather in Paris?")
+    settings = OpenAIChatPromptExecutionSettings(function_choice_behavior=FunctionChoiceBehavior.Auto())
+
+    reply = await svc.get_chat_message_content(history, settings, kernel=kernel)
+
+    assert reply is not None
+    assert str(reply) == "Sunny in Paris."
+    assert any(isinstance(item, ReasoningContent) and item.text == "R2 think" for item in reply.items)
+    assert len(captured_requests) == 2
+
+    second_messages = captured_requests[1]["messages"]
+    assert second_messages[1]["role"] == "assistant"
+    assert second_messages[1]["reasoning_content"] == "R1 think"
+    assert second_messages[1]["tool_calls"][0]["id"] == "call_1"
+    assert second_messages[2]["role"] == "tool"
+
+    # Follow-up turn must also serialize text reply as a plain string + top-level reasoning_content.
+    history.add_message(reply)
+    history.add_user_message("thanks")
+    prepared = svc._prepare_chat_history_for_request(history)
+    assert prepared[-2] == {
+        "role": "assistant",
+        "content": "Sunny in Paris.",
+        "reasoning_content": "R2 think",
+    }
+    assert isinstance(prepared[-2]["content"], str)
+
+
+async def test_scmc_preserves_reasoning_content_across_auto_function_calling():
+    captured_requests: list[dict] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        captured_requests.append(body)
+        if len(captured_requests) == 1:
+            chunks = [
+                {
+                    "id": "s1",
+                    "object": "chat.completion.chunk",
+                    "created": 0,
+                    "model": "deepseek-flash",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"role": "assistant", "reasoning_content": "R1 "},
+                            "finish_reason": None,
+                        }
+                    ],
+                },
+                {
+                    "id": "s1",
+                    "object": "chat.completion.chunk",
+                    "created": 0,
+                    "model": "deepseek-flash",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "reasoning_content": "think",
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {"name": "w-get_weather", "arguments": '{"city":"Paris"}'},
+                                    }
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                },
+            ]
+        else:
+            chunks = [
+                {
+                    "id": "s2",
+                    "object": "chat.completion.chunk",
+                    "created": 0,
+                    "model": "deepseek-flash",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": "Sunny in Paris."},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+            ]
+        sse = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+        return httpx.Response(200, content=sse.encode(), headers={"content-type": "text/event-stream"})
+
+    client = AsyncOpenAI(
+        api_key="test-key",
+        base_url="https://api.deepseek.com",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    svc = OpenAIChatCompletion(ai_model_id="deepseek-flash", async_client=client)
+    kernel = Kernel()
+    kernel.add_function("w", kernel_function(lambda city: "sunny", name="get_weather"))
+    history = ChatHistory()
+    history.add_user_message("weather in Paris?")
+    settings = OpenAIChatPromptExecutionSettings(function_choice_behavior=FunctionChoiceBehavior.Auto())
+
+    collected: list[StreamingChatMessageContent] = []
+    async for msg in svc.get_streaming_chat_message_content(history, settings, kernel=kernel):
+        if msg is not None:
+            collected.append(msg)
+
+    assert len(captured_requests) == 2
+    assert any(
+        isinstance(item, StreamingReasoningContent) and item.text == "R1 "
+        for chunk in collected
+        for item in chunk.items
+    )
+    second_messages = captured_requests[1]["messages"]
+    assert second_messages[1]["role"] == "assistant"
+    assert second_messages[1]["reasoning_content"] == "R1 think"
+    assert second_messages[1]["tool_calls"][0]["id"] == "call_1"
+    assert second_messages[2]["role"] == "tool"
+
+
+def test_prepare_chat_history_for_request_without_reasoning_unchanged(openai_unit_test_env):
+    svc = OpenAIChatCompletion()
+    history = ChatHistory()
+    history.add_user_message("hi")
+    history.add_message(ChatMessageContent(role=AuthorRole.ASSISTANT, content="hello"))
+
+    prepared = svc._prepare_chat_history_for_request(history)
+    assert prepared == [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello"},
+    ]
+    assert "reasoning_content" not in prepared[1]

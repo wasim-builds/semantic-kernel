@@ -30,7 +30,9 @@ from semantic_kernel.contents.chat_history import ChatHistory
 from semantic_kernel.contents.chat_message_content import ChatMessageContent
 from semantic_kernel.contents.file_reference_content import FileReferenceContent
 from semantic_kernel.contents.function_call_content import FunctionCallContent
+from semantic_kernel.contents.reasoning_content import ReasoningContent
 from semantic_kernel.contents.streaming_chat_message_content import StreamingChatMessageContent
+from semantic_kernel.contents.streaming_reasoning_content import StreamingReasoningContent
 from semantic_kernel.contents.streaming_text_content import StreamingTextContent
 from semantic_kernel.contents.text_content import TextContent
 from semantic_kernel.contents.utils.author_role import AuthorRole
@@ -176,6 +178,8 @@ class OpenAIChatCompletionBase(OpenAIHandler, ChatCompletionClientBase):
 
         items: list[Any] = self._get_tool_calls_from_chat_choice(choice)
         items.extend(self._get_function_call_from_chat_choice(choice))
+        if reasoning_content := getattr(choice.message, "reasoning_content", None):
+            items.append(ReasoningContent(text=reasoning_content))
         if choice.message.content:
             items.append(TextContent(text=choice.message.content))
         elif hasattr(choice.message, "refusal") and choice.message.refusal:
@@ -203,6 +207,8 @@ class OpenAIChatCompletionBase(OpenAIHandler, ChatCompletionClientBase):
 
         items: list[Any] = self._get_tool_calls_from_chat_choice(choice)
         items.extend(self._get_function_call_from_chat_choice(choice))
+        if choice.delta and (reasoning_content := getattr(choice.delta, "reasoning_content", None)):
+            items.append(StreamingReasoningContent(choice_index=choice.index, text=reasoning_content))
         if choice.delta and choice.delta.content is not None:
             items.append(StreamingTextContent(choice_index=choice.index, text=choice.delta.content))
         return StreamingChatMessageContent(
@@ -295,15 +301,34 @@ class OpenAIChatCompletionBase(OpenAIHandler, ChatCompletionClientBase):
             prepared_chat_history (Any): The prepared chat history for a request.
         """
         return [
-            {
-                **message.to_dict(role_key=role_key, content_key=content_key),
-                role_key: "developer"
-                if self.instruction_role == "developer" and message.to_dict(role_key=role_key)[role_key] == "system"
-                else message.to_dict(role_key=role_key)[role_key],
-            }
+            self._serialize_chat_message(message, role_key=role_key, content_key=content_key)
             for message in chat_history.messages
             if not isinstance(message, (AnnotationContent, FileReferenceContent))
         ]
+
+    def _serialize_chat_message(
+        self,
+        message: "ChatMessageContent",
+        role_key: str = "role",
+        content_key: str = "content",
+    ) -> dict[str, Any]:
+        """Serialize a chat message for OpenAI-compatible requests, keeping reasoning_content top-level."""
+        reasoning_items = [item for item in message.items if isinstance(item, ReasoningContent)]
+        if reasoning_items:
+            non_reasoning_items = [item for item in message.items if not isinstance(item, ReasoningContent)]
+            serialized = message.model_copy(update={"items": non_reasoning_items}).to_dict(
+                role_key=role_key, content_key=content_key
+            )
+            if not non_reasoning_items and content_key in serialized:
+                serialized[content_key] = ""
+            reasoning_text = "".join(item.text for item in reasoning_items if item.text)
+            if reasoning_text and message.role == AuthorRole.ASSISTANT:
+                serialized["reasoning_content"] = reasoning_text
+        else:
+            serialized = message.to_dict(role_key=role_key, content_key=content_key)
+        if self.instruction_role == "developer" and serialized[role_key] == "system":
+            serialized[role_key] = "developer"
+        return serialized
 
     # endregion
 
